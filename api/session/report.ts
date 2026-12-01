@@ -1,5 +1,5 @@
 import type { ServerResponse } from 'http';
-import { formatGeminiError, generateSessionReport } from '../../server/geminiService.ts';
+import { generateSessionReport } from '../../server/linguisticEngine.ts';
 import type { CorrectionItem, SessionConfig, TranscriptMessage } from '../../src/types.ts';
 import { readJsonBody, sendJson } from '../_http.ts';
 import type { ServerlessRequest } from '../_http.ts';
@@ -35,8 +35,7 @@ export default async function handler(req: ServerlessRequest, res: ServerRespons
     });
 
     sendJson(res, 200, report);
-  } catch (err) {
-    const formatted = formatGeminiError(err);
-    sendJson(res, formatted.status, { error: formatted.message });
+  } catch {
+    sendJson(res, 500, { error: 'Erro ao gerar relatório da sessão.' });
   }
 }

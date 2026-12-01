@@ -1,5 +1,5 @@
 import type { ServerResponse } from 'http';
-import { evaluatePronunciationAttempt, formatGeminiError } from '../../server/geminiService.ts';
+import { evaluatePronunciationAttempt } from '../../server/linguisticEngine.ts';
 import type { SessionConfig } from '../../src/types.ts';
 import { readJsonBody, sendJson } from '../_http.ts';
 import type { ServerlessRequest } from '../_http.ts';
@@ -12,22 +12,22 @@ export default async function handler(req: ServerlessRequest, res: ServerRespons
 
   try {
     const body = await readJsonBody<{
-      audioBase64?: string;
-      mimeType?: string;
+      spokenTranscript?: string;
+      rmsPeak?: number;
       targetPhrase?: string;
       targetLanguage?: SessionConfig['targetLanguage'];
       explanationLanguage?: SessionConfig['explanationLanguage'];
       level?: SessionConfig['level'];
     }>(req);
 
-    if (!body.audioBase64 || !body.targetPhrase) {
-      sendJson(res, 400, { error: 'Áudio e frase alvo são obrigatórios.' });
+    if (!body.targetPhrase) {
+      sendJson(res, 400, { error: 'Frase alvo é obrigatória.' });
       return;
     }
 
     const evaluation = await evaluatePronunciationAttempt({
-      audioBase64: body.audioBase64,
-      mimeType: body.mimeType || 'audio/wav',
+      spokenTranscript: body.spokenTranscript || '',
+      rmsPeak: typeof body.rmsPeak === 'number' ? body.rmsPeak : 0.05,
       targetPhrase: body.targetPhrase,
       targetLanguage: body.targetLanguage || 'en-US',
       explanationLanguage: body.explanationLanguage || 'pt',
@@ -35,8 +35,7 @@ export default async function handler(req: ServerlessRequest, res: ServerRespons
     });
 
     sendJson(res, 200, evaluation);
-  } catch (err) {
-    const formatted = formatGeminiError(err);
-    sendJson(res, formatted.status, { error: formatted.message });
+  } catch {
+    sendJson(res, 500, { error: 'Erro ao avaliar pronúncia.' });
   }
 }

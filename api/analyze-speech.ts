@@ -1,5 +1,5 @@
 import type { ServerResponse } from 'http';
-import { analyzeSpeechTurn, formatGeminiError } from '../server/geminiService.ts';
+import { analyzeSpeechTurn } from '../server/linguisticEngine.ts';
 import type { SessionConfig } from '../src/types.ts';
 import { readJsonBody, sendJson } from './_http.ts';
 import type { ServerlessRequest } from './_http.ts';
@@ -12,31 +12,30 @@ export default async function handler(req: ServerlessRequest, res: ServerRespons
 
   try {
     const body = await readJsonBody<{
-      audioBase64?: string;
-      mimeType?: string;
       transcript?: string;
       config?: SessionConfig;
       recentContext?: string;
+      pauseCount?: number;
+      durationMs?: number;
     }>(req);
 
-    if (!body.config || (!body.transcript?.trim() && !body.audioBase64)) {
+    if (!body.config || typeof body.transcript !== 'string') {
       sendJson(res, 400, {
-        error: 'Transcrição ou áudio e configuração são obrigatórios.',
+        error: 'Transcrição e configuração são obrigatórios.',
       });
       return;
     }
 
     const result = await analyzeSpeechTurn({
-      audioBase64: body.audioBase64,
-      mimeType: body.mimeType || 'audio/wav',
-      transcript: body.transcript || '',
+      transcript: body.transcript,
       config: body.config,
       recentContext: body.recentContext,
+      pauseCount: body.pauseCount,
+      durationMs: body.durationMs,
     });
 
     sendJson(res, 200, result);
-  } catch (err) {
-    const formatted = formatGeminiError(err);
-    sendJson(res, formatted.status, { error: formatted.message });
+  } catch {
+    sendJson(res, 500, { error: 'Erro interno ao analisar a frase.' });
   }
 }

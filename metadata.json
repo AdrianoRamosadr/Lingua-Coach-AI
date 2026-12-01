@@ -1,6 +1,6 @@
 {
   "name": "Lingua Coach AI",
-  "description": "Professor particular de idiomas com inteligência artificial em tempo real para Português e Inglês — correção de pronúncia, gramática, vocabulário, fluência e naturalidade.",
+  "description": "Professor particular de idiomas em tempo real para Português e Inglês — correção de pronúncia, gramática, vocabulário, fluência e naturalidade.",
   "requestFramePermissions": ["microphone"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }

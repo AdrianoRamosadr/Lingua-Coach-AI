@@ -4,11 +4,14 @@ import {
   BookMarked,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   FileBarChart2,
   Loader2,
   Mic,
   MicOff,
   Send,
+  SlidersHorizontal,
   Square,
   Volume2,
   XCircle,
@@ -33,12 +36,13 @@ import type {
   VocabularyItem,
 } from '../types.ts';
 import {
-  Pcm24kPlayer,
-  encodeWavBase64FromInt16Chunks,
-  float32ToInt16Pcm,
-  int16ToBase64,
+  getSpeechRecognitionConstructor,
   playReferenceTts,
-  resampleFloat32,
+  stopAllSpeech,
+} from '../utils/audio.ts';
+import type {
+  BrowserSpeechRecognition,
+  SpeechPlaybackHandle,
 } from '../utils/audio.ts';
 import { AudioWaveform } from './AudioWaveform.tsx';
 import { CorrectionCard } from './CorrectionCard.tsx';
@@ -59,6 +63,12 @@ type ConnectionState =
   | 'speaking'
   | 'error';
 
+const QUICK_TEST_PHRASES = [
+  'I have 20 years and I live in Angola.',
+  'I am 20 years old and I live in Angola.',
+  'Para mim fazer esse exercício é difícil.',
+];
+
 export function LiveSessionStudio({
   config,
   onConfigChange,
@@ -68,11 +78,11 @@ export function LiveSessionStudio({
 }: LiveSessionStudioProps) {
   const [connState, setConnState] = useState<ConnectionState>('idle');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [infoNotice, setInfoNotice] = useState<string | null>(null);
   const [transcript, setTranscript] = useState<TranscriptMessage[]>([]);
   const [corrections, setCorrections] = useState<CorrectionItem[]>([]);
   const [sessionVocab, setSessionVocab] = useState<VocabularyItem[]>([]);
   const [liveUserDraft, setLiveUserDraft] = useState('');
-  const [liveCoachDraft, setLiveCoachDraft] = useState('');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isGeneratingReport, setIsGeneratingReport] = useState(false);
   const [activeRightTab, setActiveRightTab] = useState<'corrections' | 'vocabulary'>('corrections');
@@ -81,28 +91,28 @@ export function LiveSessionStudio({
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [analyserNode, setAnalyserNode] = useState<AnalyserNode | null>(null);
   const [playingCoachMsgId, setPlayingCoachMsgId] = useState<string | null>(null);
+  const [showMobileConfig, setShowMobileConfig] = useState(false);
+  const [autoMicLang, setAutoMicLang] = useState<'en-US' | 'pt-PT'>('en-US');
 
-  const wsRef = useRef<WebSocket | null>(null);
   const inputAudioCtxRef = useRef<AudioContext | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
-  const playerRef = useRef<Pcm24kPlayer | null>(null);
-  const htmlAudioRef = useRef<HTMLAudioElement | null>(null);
-  const turnAudioChunksRef = useRef<Int16Array[]>([]);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const speechHandleRef = useRef<SpeechPlaybackHandle | null>(null);
+
   const userDraftRef = useRef('');
-  const coachDraftRef = useRef('');
-  const isFinalizingUserTurnRef = useRef(false);
+  const pendingFinalRef = useRef('');
+  const pauseCountRef = useRef(0);
+  const wasSpeakingRef = useRef(false);
+  const silenceTimerRef = useRef<number | null>(null);
+  const timerRef = useRef<number | null>(null);
   const transcriptRef = useRef<TranscriptMessage[]>([]);
   const configRef = useRef<SessionConfig>(config);
-  const timerRef = useRef<number | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
-  const transportModeRef = useRef<'ws-live' | 'http-turns'>('ws-live');
-  const wsEstablishedRef = useRef(false);
+  const correctionsPanelRef = useRef<HTMLElement | null>(null);
   const voiceActiveRef = useRef(false);
-  const hasSpeechInTurnRef = useRef(false);
-  const lastVoiceAtRef = useRef(0);
+  const coachSpeakingRef = useRef(false);
   const isSubmittingTurnRef = useRef(false);
-  const [transportMode, setTransportMode] = useState<'ws-live' | 'http-turns'>('ws-live');
 
   useEffect(() => {
     configRef.current = config;
@@ -111,20 +121,43 @@ export function LiveSessionStudio({
   useEffect(() => {
     transcriptRef.current = transcript;
     transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [transcript, liveUserDraft, liveCoachDraft]);
+  }, [transcript, liveUserDraft]);
 
   const stopTimer = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    if (silenceTimerRef.current !== null) {
+      window.clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
   }, []);
 
-  const teardownAudioAndWs = useCallback(() => {
+  const stopRecognition = useCallback(() => {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.onend = null;
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+  }, []);
+
+  const teardownAudio = useCallback(() => {
     voiceActiveRef.current = false;
-    hasSpeechInTurnRef.current = false;
+    coachSpeakingRef.current = false;
     isSubmittingTurnRef.current = false;
     stopTimer();
+    stopRecognition();
+    stopAllSpeech();
+
+    if (speechHandleRef.current) {
+      speechHandleRef.current.stop();
+      speechHandleRef.current = null;
+    }
     if (processorRef.current) {
       processorRef.current.disconnect();
       processorRef.current.onaudioprocess = null;
@@ -139,296 +172,294 @@ export function LiveSessionStudio({
       inputAudioCtxRef.current = null;
     }
     setAnalyserNode(null);
-
-    if (wsRef.current) {
-      try {
-        if (wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ type: 'stop' }));
-        }
-        wsRef.current.close();
-      } catch {
-        // ignore
-      }
-      wsRef.current = null;
-    }
-
-    if (htmlAudioRef.current) {
-      try {
-        htmlAudioRef.current.pause();
-      } catch {
-        // ignore
-      }
-      htmlAudioRef.current = null;
-    }
-
-    if (playerRef.current) {
-      playerRef.current.close();
-      playerRef.current = null;
-    }
-  }, [stopTimer]);
+  }, [stopRecognition, stopTimer]);
 
   useEffect(() => {
     return () => {
-      teardownAudioAndWs();
+      teardownAudio();
     };
-  }, [teardownAudioAndWs]);
+  }, [teardownAudio]);
 
-  const analyzeUtterance = useCallback(
-    async (spokenText: string, userMsgId: string, wavBase64?: string) => {
+  const speakCoachReply = useCallback(
+    async (text: string, detectedUserLang?: 'pt' | 'en' | 'unknown') => {
+      if (!text.trim()) return;
+      coachSpeakingRef.current = true;
+      setConnState('speaking');
+
+      const lang: 'pt' | 'en' =
+        configRef.current.explanationLanguage === 'pt'
+          ? 'pt'
+          : detectedUserLang === 'pt'
+            ? 'pt'
+            : configRef.current.targetLanguage.startsWith('pt')
+              ? 'pt'
+              : 'en';
+
+      try {
+        const handle = await playReferenceTts({
+          text,
+          voiceName: configRef.current.voiceName,
+          language: lang,
+          variant: configRef.current.targetLanguage,
+        });
+        speechHandleRef.current = handle;
+        handle.onended = () => {
+          speechHandleRef.current = null;
+          coachSpeakingRef.current = false;
+          setConnState(voiceActiveRef.current ? 'listening' : 'idle');
+        };
+        handle.onerror = () => {
+          speechHandleRef.current = null;
+          coachSpeakingRef.current = false;
+          setConnState(voiceActiveRef.current ? 'listening' : 'idle');
+        };
+      } catch {
+        coachSpeakingRef.current = false;
+        setConnState(voiceActiveRef.current ? 'listening' : 'idle');
+      }
+    },
+    []
+  );
+
+  const processUserUtterance = useCallback(
+    async (spokenText: string, options: { speakReply: boolean; pauseCount?: number }) => {
       const clean = spokenText.trim();
-      if (!clean && !wavBase64) return;
+      if (!clean || isSubmittingTurnRef.current) return;
+
+      isSubmittingTurnRef.current = true;
+      setErrorMessage(null);
       setIsAnalyzing(true);
+      setConnState('processing');
+
+      const userMsgId = `msg-u-${Date.now()}`;
+      setTranscript((prev) => [
+        ...prev,
+        {
+          id: userMsgId,
+          speaker: 'user',
+          text: clean,
+          timestamp: Date.now(),
+        },
+      ]);
+
       try {
         const recentContext = transcriptRef.current
           .slice(-6)
           .map((m) => `${m.speaker === 'user' ? 'Aluno' : 'Professor'}: ${m.text}`)
           .join('\n');
 
-        const res = await fetch('/api/analyze-speech', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            audioBase64: wavBase64,
-            mimeType: wavBase64 ? 'audio/wav' : undefined,
-            transcript: clean,
-            config: configRef.current,
-            recentContext,
+        const recurring = profile.recurringDifficulties.map(
+          (d) => `${d.category}: ${d.pattern}`
+        );
+
+        const [analysisRes, replyRes] = await Promise.all([
+          fetch('/api/analyze-speech', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              transcript: clean,
+              config: configRef.current,
+              recentContext,
+              pauseCount: options.pauseCount ?? 0,
+            }),
           }),
-        });
-
-        if (!res.ok) return;
-        const analysis = (await res.json()) as SpeechAnalysisResult;
-
-        const newCorrections: CorrectionItem[] = (analysis.corrections || []).map(
-          (c, idx) => ({
-            ...c,
-            id: `corr-${Date.now()}-${idx}`,
-            timestamp: Date.now(),
-          })
-        );
-
-        const newVocab: VocabularyItem[] = (analysis.suggestedVocabulary || []).map(
-          (v, idx) => ({
-            ...v,
-            id: `voc-${Date.now()}-${idx}`,
-            learnedAt: Date.now(),
-          })
-        );
-
-        setTranscript((prev) =>
-          prev.map((msg) =>
-            msg.id === userMsgId
-              ? {
-                  ...msg,
-                  text: analysis.accurateTranscript || msg.text,
-                  detectedLanguage: analysis.detectedLanguage,
-                  isUnclear: analysis.needsClarification,
-                  isCorrectAsSpoken:
-                    analysis.isAlreadyNaturalAndCorrect && newCorrections.length === 0,
-                  correctionIds: newCorrections.map((c) => c.id),
-                }
-              : msg
-          )
-        );
-
-        if (newCorrections.length > 0) {
-          setCorrections((prev) => [...newCorrections, ...prev]);
-        }
-        if (newVocab.length > 0) {
-          setSessionVocab((prev) => [...newVocab, ...prev]);
-          onSaveVocabulary(newVocab);
-        }
-      } catch {
-        // Non-blocking enrichment failure
-      } finally {
-        setIsAnalyzing(false);
-      }
-    },
-    [onSaveVocabulary]
-  );
-
-  const commitUserTurnIfPending = useCallback(() => {
-    if (isFinalizingUserTurnRef.current) return;
-    const text = userDraftRef.current.trim();
-    const chunks = turnAudioChunksRef.current;
-    if (!text && chunks.length === 0) return;
-    if (!text) {
-      turnAudioChunksRef.current = [];
-      return;
-    }
-
-    isFinalizingUserTurnRef.current = true;
-    userDraftRef.current = '';
-    setLiveUserDraft('');
-
-    const wavBase64 =
-      chunks.length > 0 ? encodeWavBase64FromInt16Chunks(chunks, 16000) : undefined;
-    turnAudioChunksRef.current = [];
-
-    const msgId = `msg-u-${Date.now()}`;
-    const userMsg: TranscriptMessage = {
-      id: msgId,
-      speaker: 'user',
-      text,
-      timestamp: Date.now(),
-    };
-    setTranscript((prev) => [...prev, userMsg]);
-    void analyzeUtterance(text, msgId, wavBase64);
-    isFinalizingUserTurnRef.current = false;
-  }, [analyzeUtterance]);
-
-  const commitCoachTurnIfPending = useCallback(() => {
-    const text = coachDraftRef.current.trim();
-    if (!text) return;
-    coachDraftRef.current = '';
-    setLiveCoachDraft('');
-    const coachMsg: TranscriptMessage = {
-      id: `msg-c-${Date.now()}`,
-      speaker: 'coach',
-      text,
-      timestamp: Date.now(),
-    };
-    setTranscript((prev) => [...prev, coachMsg]);
-  }, []);
-
-  const submitHttpVoiceTurn = useCallback(async (force = false) => {
-    if (isSubmittingTurnRef.current || (!voiceActiveRef.current && !force)) return;
-    const chunks = turnAudioChunksRef.current;
-    if (chunks.length < 3) {
-      turnAudioChunksRef.current = [];
-      hasSpeechInTurnRef.current = false;
-      return;
-    }
-
-    isSubmittingTurnRef.current = true;
-    hasSpeechInTurnRef.current = false;
-    turnAudioChunksRef.current = [];
-    setConnState('processing');
-    setIsAnalyzing(true);
-
-    try {
-      const wavBase64 = encodeWavBase64FromInt16Chunks(chunks, 16000);
-      const recurring = profile.recurringDifficulties.map(
-        (d) => `${d.category}: ${d.pattern}`
-      );
-      const res = await fetch('/api/voice-turn', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioBase64: wavBase64,
-          mimeType: 'audio/wav',
-          config: configRef.current,
-          history: transcriptRef.current.slice(-8).map((m) => ({
-            speaker: m.speaker,
-            text: m.text,
-          })),
-          recurringDifficulties: recurring,
-        }),
-      });
-
-      const data = (await res.json()) as {
-        analysis?: SpeechAnalysisResult;
-        coachReply?: string;
-        coachAudioBase64?: string;
-        error?: string;
-      };
-
-      if (!res.ok || !data.analysis) {
-        throw new Error(data.error || 'Erro ao processar fala.');
-      }
-
-      const analysis = data.analysis;
-      const newCorrections: CorrectionItem[] = (analysis.corrections || []).map(
-        (c, idx) => ({
-          ...c,
-          id: `corr-${Date.now()}-${idx}`,
-          timestamp: Date.now(),
-        })
-      );
-      const newVocab: VocabularyItem[] = (analysis.suggestedVocabulary || []).map(
-        (v, idx) => ({
-          ...v,
-          id: `voc-${Date.now()}-${idx}`,
-          learnedAt: Date.now(),
-        })
-      );
-
-      if (analysis.accurateTranscript?.trim()) {
-        setTranscript((prev) => [
-          ...prev,
-          {
-            id: `msg-u-${Date.now()}`,
-            speaker: 'user',
-            text: analysis.accurateTranscript,
-            detectedLanguage: analysis.detectedLanguage,
-            isUnclear: analysis.needsClarification,
-            isCorrectAsSpoken:
-              analysis.isAlreadyNaturalAndCorrect && newCorrections.length === 0,
-            correctionIds: newCorrections.map((c) => c.id),
-            timestamp: Date.now(),
-          },
+          fetch('/api/coach/reply', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              userText: clean,
+              config: configRef.current,
+              history: transcriptRef.current.slice(-8).map((m) => ({
+                speaker: m.speaker,
+                text: m.text,
+              })),
+              recurringDifficulties: recurring,
+            }),
+          }),
         ]);
-      }
 
-      if (newCorrections.length > 0) {
-        setCorrections((prev) => [...newCorrections, ...prev]);
-      }
-      if (newVocab.length > 0) {
-        setSessionVocab((prev) => [...newVocab, ...prev]);
-        onSaveVocabulary(newVocab);
-      }
+        let detectedLang: 'pt' | 'en' | 'unknown' = 'unknown';
 
-      if (data.coachReply) {
+        if (analysisRes.ok) {
+          const analysis = (await analysisRes.json()) as SpeechAnalysisResult;
+          detectedLang = analysis.detectedLanguage;
+
+          const newCorrections: CorrectionItem[] = (analysis.corrections || []).map(
+            (c, idx) => ({
+              ...c,
+              id: `corr-${Date.now()}-${idx}`,
+              timestamp: Date.now(),
+            })
+          );
+
+          const newVocab: VocabularyItem[] = (analysis.suggestedVocabulary || []).map(
+            (v, idx) => ({
+              ...v,
+              id: `voc-${Date.now()}-${idx}`,
+              learnedAt: Date.now(),
+            })
+          );
+
+          setTranscript((prev) =>
+            prev.map((msg) =>
+              msg.id === userMsgId
+                ? {
+                    ...msg,
+                    text: analysis.accurateTranscript || msg.text,
+                    detectedLanguage: analysis.detectedLanguage,
+                    isUnclear: analysis.needsClarification,
+                    isCorrectAsSpoken:
+                      analysis.isAlreadyNaturalAndCorrect && newCorrections.length === 0,
+                    correctionIds: newCorrections.map((c) => c.id),
+                  }
+                : msg
+            )
+          );
+
+          if (newCorrections.length > 0) {
+            setCorrections((prev) => [...newCorrections, ...prev]);
+          }
+          if (newVocab.length > 0) {
+            setSessionVocab((prev) => [...newVocab, ...prev]);
+            onSaveVocabulary(newVocab);
+          }
+        }
+
+        const replyData = (await replyRes.json()) as { reply?: string; error?: string };
+        if (!replyRes.ok || !replyData.reply) {
+          throw new Error(replyData.error || 'Não foi possível obter resposta do professor.');
+        }
+
         setTranscript((prev) => [
           ...prev,
           {
             id: `msg-c-${Date.now()}`,
             speaker: 'coach',
-            text: data.coachReply!,
+            text: replyData.reply!,
             timestamp: Date.now(),
           },
         ]);
-      }
 
-      if (data.coachAudioBase64) {
-        setConnState('speaking');
-        const audio = new Audio(`data:audio/wav;base64,${data.coachAudioBase64}`);
-        htmlAudioRef.current = audio;
-        audio.onended = () => {
-          htmlAudioRef.current = null;
+        if (options.speakReply) {
+          await speakCoachReply(replyData.reply, detectedLang);
+        } else {
           setConnState(voiceActiveRef.current ? 'listening' : 'idle');
-        };
-        audio.onerror = () => {
-          htmlAudioRef.current = null;
-          setConnState(voiceActiveRef.current ? 'listening' : 'idle');
-        };
-        await audio.play().catch(() => {
-          setConnState(voiceActiveRef.current ? 'listening' : 'idle');
-        });
-      } else {
+        }
+      } catch (err) {
+        setErrorMessage(
+          err instanceof Error ? err.message : 'Erro ao processar a frase.'
+        );
         setConnState(voiceActiveRef.current ? 'listening' : 'idle');
+      } finally {
+        isSubmittingTurnRef.current = false;
+        setIsAnalyzing(false);
       }
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : 'Erro ao analisar fala.'
-      );
-      setConnState(voiceActiveRef.current ? 'listening' : 'idle');
-    } finally {
-      isSubmittingTurnRef.current = false;
-      setIsAnalyzing(false);
-    }
-  }, [onSaveVocabulary, profile.recurringDifficulties]);
+    },
+    [onSaveVocabulary, profile.recurringDifficulties, speakCoachReply]
+  );
+
+  const flushSpeechDraft = useCallback(
+    (force = false) => {
+      if (silenceTimerRef.current !== null) {
+        window.clearTimeout(silenceTimerRef.current);
+        silenceTimerRef.current = null;
+      }
+      const pending = (pendingFinalRef.current || userDraftRef.current).trim();
+      if (!pending || (!voiceActiveRef.current && !force)) return;
+      pendingFinalRef.current = '';
+      userDraftRef.current = '';
+      setLiveUserDraft('');
+      const pauses = pauseCountRef.current;
+      pauseCountRef.current = 0;
+      void processUserUtterance(pending, { speakReply: true, pauseCount: pauses });
+    },
+    [processUserUtterance]
+  );
+
+  const startRecognitionInstance = useCallback(
+    (langCode: string) => {
+      const RecognitionCtor = getSpeechRecognitionConstructor();
+      if (!RecognitionCtor) return false;
+
+      stopRecognition();
+      const recognition = new RecognitionCtor();
+      recognition.lang = langCode;
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
+
+      recognition.onresult = (event) => {
+        if (!voiceActiveRef.current || coachSpeakingRef.current) return;
+
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const text = event.results[i][0]?.transcript || '';
+          if (event.results[i].isFinal) {
+            pendingFinalRef.current = `${pendingFinalRef.current} ${text}`.trim();
+          } else {
+            interim = `${interim} ${text}`.trim();
+          }
+        }
+
+        const combined = `${pendingFinalRef.current} ${interim}`.trim();
+        userDraftRef.current = combined;
+        setLiveUserDraft(combined);
+
+        if (silenceTimerRef.current !== null) {
+          window.clearTimeout(silenceTimerRef.current);
+        }
+        if (combined) {
+          silenceTimerRef.current = window.setTimeout(() => {
+            if (pendingFinalRef.current.trim() || userDraftRef.current.trim()) {
+              flushSpeechDraft();
+            }
+          }, 1350);
+        }
+      };
+
+      recognition.onerror = (ev) => {
+        if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+          setErrorMessage(
+            'Permissão do microfone ou reconhecimento de voz bloqueada no navegador.'
+          );
+        }
+      };
+
+      recognition.onend = () => {
+        if (voiceActiveRef.current) {
+          try {
+            recognition.start();
+          } catch {
+            // ignore restart race
+          }
+        }
+      };
+
+      try {
+        recognition.start();
+        recognitionRef.current = recognition;
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [flushSpeechDraft, stopRecognition]
+  );
 
   const startLiveSession = async () => {
-    if (voiceActiveRef.current || connState === 'connecting' || connState === 'listening' || connState === 'speaking') {
+    if (
+      voiceActiveRef.current ||
+      connState === 'connecting' ||
+      connState === 'listening' ||
+      connState === 'speaking'
+    ) {
       return;
     }
 
     setErrorMessage(null);
+    setInfoNotice(null);
     setConnState('connecting');
-    wsEstablishedRef.current = false;
-    transportModeRef.current = 'ws-live';
-    setTransportMode('ws-live');
+    pauseCountRef.current = 0;
 
     let stream: MediaStream;
     try {
@@ -442,7 +473,7 @@ export function LiveSessionStudio({
     } catch {
       setConnState('error');
       setErrorMessage(
-        'Não foi possível aceder ao microfone. Verifique as permissões do navegador e tente novamente, ou utilize o campo de texto abaixo para praticar.'
+        'Não foi possível aceder ao microfone. Verifique as permissões do navegador ou utilize o campo de texto abaixo para praticar.'
       );
       return;
     }
@@ -451,7 +482,7 @@ export function LiveSessionStudio({
     voiceActiveRef.current = true;
 
     try {
-      const inputCtx = new AudioContext({ sampleRate: 16000 });
+      const inputCtx = new AudioContext();
       inputAudioCtxRef.current = inputCtx;
       if (inputCtx.state === 'suspended') {
         await inputCtx.resume();
@@ -463,191 +494,52 @@ export function LiveSessionStudio({
       source.connect(analyser);
       setAnalyserNode(analyser);
 
-      const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+      const processor = inputCtx.createScriptProcessor(2048, 1, 1);
       processorRef.current = processor;
       source.connect(processor);
       processor.connect(inputCtx.destination);
 
-      playerRef.current = new Pcm24kPlayer((speaking) => {
-        setConnState((prev) => {
-          if (prev === 'idle' || prev === 'error') return prev;
-          return speaking ? 'speaking' : 'listening';
-        });
-      });
-
-      const activateHttpTurnFallback = () => {
-        if (!voiceActiveRef.current) return;
-        if (transportModeRef.current === 'http-turns') return;
-        transportModeRef.current = 'http-turns';
-        setTransportMode('http-turns');
-        wsRef.current = null;
-        setErrorMessage(null);
-        setConnState('listening');
-        if (timerRef.current === null) {
-          timerRef.current = window.setInterval(() => {
-            setElapsedSeconds((s) => s + 1);
-          }, 1000);
-        }
-      };
-
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws/live`);
-      wsRef.current = ws;
-
-      const handshakeTimeout = window.setTimeout(() => {
-        if (!wsEstablishedRef.current && voiceActiveRef.current) {
-          try {
-            ws.close();
-          } catch {
-            // ignore
-          }
-          activateHttpTurnFallback();
-        }
-      }, 3500);
-
-      ws.onopen = () => {
-        const recurring = profile.recurringDifficulties.map(
-          (d) => `${d.category}: ${d.pattern}`
-        );
-        ws.send(
-          JSON.stringify({
-            type: 'start',
-            config: configRef.current,
-            recurringDifficulties: recurring,
-          })
-        );
-      };
-
-      ws.onmessage = (event) => {
-        const msg = JSON.parse(event.data as string) as {
-          type: string;
-          data?: string;
-          text?: string;
-          message?: string;
-        };
-
-        if (msg.type === 'ready') {
-          window.clearTimeout(handshakeTimeout);
-          wsEstablishedRef.current = true;
-          setConnState('listening');
-          if (timerRef.current === null) {
-            timerRef.current = window.setInterval(() => {
-              setElapsedSeconds((s) => s + 1);
-            }, 1000);
-          }
-          return;
-        }
-
-        if (msg.type === 'inputTranscript' && msg.text) {
-          userDraftRef.current = (userDraftRef.current + ' ' + msg.text).trim();
-          setLiveUserDraft(userDraftRef.current);
-          return;
-        }
-
-        if (msg.type === 'outputTranscript' && msg.text) {
-          commitUserTurnIfPending();
-          coachDraftRef.current = (coachDraftRef.current + ' ' + msg.text).trim();
-          setLiveCoachDraft(coachDraftRef.current);
-          return;
-        }
-
-        if (msg.type === 'audio' && msg.data) {
-          commitUserTurnIfPending();
-          playerRef.current?.enqueue(msg.data);
-          return;
-        }
-
-        if (msg.type === 'interrupted') {
-          playerRef.current?.interrupt();
-          commitCoachTurnIfPending();
-          setConnState('listening');
-          return;
-        }
-
-        if (msg.type === 'turnComplete') {
-          commitUserTurnIfPending();
-          commitCoachTurnIfPending();
-          setConnState((prev) => (prev === 'speaking' ? 'speaking' : 'listening'));
-          return;
-        }
-
-        if (msg.type === 'error') {
-          window.clearTimeout(handshakeTimeout);
-          if (!wsEstablishedRef.current) {
-            activateHttpTurnFallback();
-          } else {
-            setErrorMessage(msg.message || 'Erro na ligação em tempo real.');
-            setConnState('error');
-            teardownAudioAndWs();
-          }
-        }
-      };
-
-      ws.onerror = () => {
-        window.clearTimeout(handshakeTimeout);
-        if (!wsEstablishedRef.current && voiceActiveRef.current) {
-          activateHttpTurnFallback();
-        } else {
-          setErrorMessage('Falha na ligação WebSocket com o servidor de áudio.');
-          setConnState('error');
-          teardownAudioAndWs();
-        }
-      };
-
-      ws.onclose = () => {
-        window.clearTimeout(handshakeTimeout);
-        if (!wsEstablishedRef.current && voiceActiveRef.current) {
-          activateHttpTurnFallback();
-          return;
-        }
-        if (transportModeRef.current === 'ws-live') {
-          commitUserTurnIfPending();
-          commitCoachTurnIfPending();
-          setConnState((prev) => (prev === 'error' ? 'error' : 'idle'));
-        }
-      };
-
+      let silenceFrames = 0;
       processor.onaudioprocess = (e) => {
-        if (!voiceActiveRef.current) return;
+        if (!voiceActiveRef.current || coachSpeakingRef.current) return;
         const raw = e.inputBuffer.getChannelData(0);
-        const resampled = resampleFloat32(raw, inputCtx.sampleRate, 16000);
-        const int16 = float32ToInt16Pcm(resampled);
-
         let sumSq = 0;
-        for (let i = 0; i < resampled.length; i++) {
-          sumSq += resampled[i] * resampled[i];
+        for (let i = 0; i < raw.length; i++) {
+          sumSq += raw[i] * raw[i];
         }
-        const rms = Math.sqrt(sumSq / resampled.length);
-
-        if (transportModeRef.current === 'ws-live') {
-          if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-          if (rms > 0.012 && turnAudioChunksRef.current.length < 95) {
-            turnAudioChunksRef.current.push(int16);
-          }
-          const b64 = int16ToBase64(int16);
-          wsRef.current.send(JSON.stringify({ type: 'audio', data: b64 }));
-        } else {
-          // Automatic turn-based voice mode (serverless / Vercel compatible)
-          if (isSubmittingTurnRef.current || htmlAudioRef.current) return;
-          const now = Date.now();
-          if (rms > 0.015) {
-            hasSpeechInTurnRef.current = true;
-            lastVoiceAtRef.current = now;
-          }
-          if (hasSpeechInTurnRef.current && turnAudioChunksRef.current.length < 85) {
-            turnAudioChunksRef.current.push(int16);
-          }
-          if (
-            hasSpeechInTurnRef.current &&
-            now - lastVoiceAtRef.current > 1400 &&
-            turnAudioChunksRef.current.length >= 4
-          ) {
-            void submitHttpVoiceTurn();
+        const rms = Math.sqrt(sumSq / raw.length);
+        if (rms > 0.018) {
+          wasSpeakingRef.current = true;
+          silenceFrames = 0;
+        } else if (wasSpeakingRef.current) {
+          silenceFrames += 1;
+          if (silenceFrames === 12) {
+            pauseCountRef.current += 1;
+            wasSpeakingRef.current = false;
           }
         }
       };
+
+      const recognitionLang =
+        configRef.current.targetLanguage === 'auto'
+          ? autoMicLang
+          : configRef.current.targetLanguage;
+
+      const started = startRecognitionInstance(recognitionLang);
+      if (!started) {
+        setInfoNotice(
+          'O microfone está ativo para monitorização, mas este navegador não suporta transcrição automática de voz. Use o campo de texto abaixo ou experimente no Chrome/Edge.'
+        );
+      }
+
+      setConnState('listening');
+      if (timerRef.current === null) {
+        timerRef.current = window.setInterval(() => {
+          setElapsedSeconds((s) => s + 1);
+        }, 1000);
+      }
     } catch (err) {
-      teardownAudioAndWs();
+      teardownAudio();
       setConnState('error');
       setErrorMessage(
         err instanceof Error ? err.message : 'Erro ao iniciar captura de áudio.'
@@ -656,18 +548,21 @@ export function LiveSessionStudio({
   };
 
   const pauseLiveSession = () => {
-    const hasPendingTurn =
-      transportModeRef.current === 'http-turns' &&
-      hasSpeechInTurnRef.current &&
-      turnAudioChunksRef.current.length >= 4;
-    if (hasPendingTurn) {
-      void submitHttpVoiceTurn(true);
+    const hasPending = Boolean((pendingFinalRef.current || userDraftRef.current).trim());
+    if (hasPending) {
+      flushSpeechDraft(true);
     }
-    commitUserTurnIfPending();
-    commitCoachTurnIfPending();
-    teardownAudioAndWs();
-    if (!hasPendingTurn) {
+    teardownAudio();
+    if (!hasPending) {
       setConnState('idle');
+    }
+  };
+
+  const toggleAutoMicLanguage = () => {
+    const nextLang = autoMicLang === 'en-US' ? 'pt-PT' : 'en-US';
+    setAutoMicLang(nextLang);
+    if (voiceActiveRef.current) {
+      startRecognitionInstance(nextLang);
     }
   };
 
@@ -676,66 +571,7 @@ export function LiveSessionStudio({
     const trimmed = textInput.trim();
     if (!trimmed) return;
     setTextInput('');
-    setErrorMessage(null);
-
-    const userMsgId = `msg-u-${Date.now()}`;
-    const userMsg: TranscriptMessage = {
-      id: userMsgId,
-      speaker: 'user',
-      text: trimmed,
-      timestamp: Date.now(),
-    };
-    setTranscript((prev) => [...prev, userMsg]);
-
-    // Always run 5-category linguistic analysis
-    void analyzeUtterance(trimmed, userMsgId);
-
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'text', text: trimmed }));
-      return;
-    }
-
-    // Direct server text+voice coach reply when live mic stream is idle
-    setConnState('processing');
-    try {
-      const recurring = profile.recurringDifficulties.map(
-        (d) => `${d.category}: ${d.pattern}`
-      );
-      const res = await fetch('/api/coach/reply', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          userText: trimmed,
-          config,
-          history: transcriptRef.current.slice(-8).map((m) => ({
-            speaker: m.speaker,
-            text: m.text,
-          })),
-          recurringDifficulties: recurring,
-        }),
-      });
-      const data = (await res.json()) as { reply?: string; error?: string };
-      if (!res.ok || !data.reply) {
-        throw new Error(data.error || 'Não foi possível obter resposta do professor.');
-      }
-
-      const coachMsgId = `msg-c-${Date.now()}`;
-      setTranscript((prev) => [
-        ...prev,
-        {
-          id: coachMsgId,
-          speaker: 'coach',
-          text: data.reply!,
-          timestamp: Date.now(),
-        },
-      ]);
-      setConnState('idle');
-    } catch (err) {
-      setConnState('idle');
-      setErrorMessage(
-        err instanceof Error ? err.message : 'Erro ao comunicar com o professor.'
-      );
-    }
+    await processUserUtterance(trimmed, { speakReply: false });
   };
 
   const handlePlayCoachMessage = async (msg: TranscriptMessage) => {
@@ -760,9 +596,7 @@ export function LiveSessionStudio({
   };
 
   const handleFinishSession = async () => {
-    commitUserTurnIfPending();
-    commitCoachTurnIfPending();
-    teardownAudioAndWs();
+    teardownAudio();
     setConnState('idle');
 
     if (transcriptRef.current.length === 0) {
@@ -838,7 +672,7 @@ export function LiveSessionStudio({
     switch (connState) {
       case 'connecting':
         return {
-          label: 'A ligar ao professor de voz...',
+          label: 'A iniciar microfone...',
           tone: 'text-amber-700 dark:text-amber-300',
           icon: <Loader2 className="h-4 w-4 animate-spin" />,
         };
@@ -862,7 +696,7 @@ export function LiveSessionStudio({
         };
       case 'error':
         return {
-          label: 'Ligação interrompida',
+          label: 'Microfone indisponível',
           tone: 'text-rose-700 dark:text-rose-300',
           icon: <XCircle className="h-4 w-4" />,
         };
@@ -878,14 +712,43 @@ export function LiveSessionStudio({
   const statusInfo = statusDescriptor();
 
   return (
-    <div className="space-y-6">
-      {/* Workspace Configuration Strip */}
+    <div className="space-y-4 sm:space-y-6">
+      {/* Workspace Configuration Strip (Collapsible on narrow mobile screens) */}
       <section
         aria-label="Configuração da sessão"
-        className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#131924]"
+        className="rounded-xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#131924]"
       >
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-6">
-          <label className="block">
+        <div className="flex items-center justify-between gap-3 sm:hidden">
+          <div className="min-w-0 text-xs text-slate-600 dark:text-slate-300">
+            <span className="font-semibold text-slate-900 dark:text-slate-100">
+              {activeLangMeta.shortLabel}
+            </span>
+            <span className="mx-1.5 text-slate-400" aria-hidden="true">
+              ·
+            </span>
+            <span className="truncate">{activeModeMeta.label}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowMobileConfig((v) => !v)}
+            className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span>Configurar</span>
+            {showMobileConfig ? (
+              <ChevronUp className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5" />
+            )}
+          </button>
+        </div>
+
+        <div
+          className={`${
+            showMobileConfig ? 'mt-3 grid' : 'hidden sm:grid'
+          } grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-6`}
+        >
+          <label className="block min-w-0">
             <span className="mb-1 block text-xs font-medium text-slate-500 dark:text-slate-400">
               Idioma de prática (PT / EN)
             </span>
@@ -898,7 +761,7 @@ export function LiveSessionStudio({
                   targetLanguage: e.target.value as SessionConfig['targetLanguage'],
                 })
               }
-              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             >
               {TARGET_LANGUAGE_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -908,7 +771,7 @@ export function LiveSessionStudio({
             </select>
           </label>
 
-          <label className="block">
+          <label className="block min-w-0">
             <span className="mb-1 block text-xs font-medium text-slate-500 dark:text-slate-400">
               Explicações em
             </span>
@@ -922,7 +785,7 @@ export function LiveSessionStudio({
                     .value as SessionConfig['explanationLanguage'],
                 })
               }
-              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             >
               {EXPLANATION_LANGUAGE_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -932,7 +795,7 @@ export function LiveSessionStudio({
             </select>
           </label>
 
-          <label className="block">
+          <label className="block min-w-0">
             <span className="mb-1 block text-xs font-medium text-slate-500 dark:text-slate-400">
               Nível de aprendizagem
             </span>
@@ -945,7 +808,7 @@ export function LiveSessionStudio({
                   level: e.target.value as SessionConfig['level'],
                 })
               }
-              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             >
               {LEARNING_LEVEL_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -955,7 +818,7 @@ export function LiveSessionStudio({
             </select>
           </label>
 
-          <label className="block">
+          <label className="block min-w-0">
             <span className="mb-1 block text-xs font-medium text-slate-500 dark:text-slate-400">
               Modo de aprendizagem
             </span>
@@ -968,7 +831,7 @@ export function LiveSessionStudio({
                   learningMode: e.target.value as SessionConfig['learningMode'],
                 })
               }
-              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             >
               {LEARNING_MODE_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -978,7 +841,7 @@ export function LiveSessionStudio({
             </select>
           </label>
 
-          <label className="block">
+          <label className="block min-w-0">
             <span className="mb-1 block text-xs font-medium text-slate-500 dark:text-slate-400">
               Momento da correção
             </span>
@@ -992,7 +855,7 @@ export function LiveSessionStudio({
                     .value as SessionConfig['correctionTiming'],
                 })
               }
-              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             >
               {CORRECTION_TIMING_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -1002,7 +865,7 @@ export function LiveSessionStudio({
             </select>
           </label>
 
-          <label className="block">
+          <label className="block min-w-0">
             <span className="mb-1 block text-xs font-medium text-slate-500 dark:text-slate-400">
               Voz do professor
             </span>
@@ -1015,7 +878,7 @@ export function LiveSessionStudio({
                   voiceName: e.target.value as SessionConfig['voiceName'],
                 })
               }
-              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             >
               {VOICE_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -1026,7 +889,7 @@ export function LiveSessionStudio({
           </label>
         </div>
 
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+        <div className="mt-3 hidden flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500 sm:flex dark:border-slate-800 dark:text-slate-400">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-medium text-slate-700 dark:text-slate-300">
               {activeModeMeta.label}
@@ -1046,19 +909,26 @@ export function LiveSessionStudio({
           className="flex items-start gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-200"
         >
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-          <div className="flex-1">{errorMessage}</div>
+          <div className="min-w-0 flex-1 break-words">{errorMessage}</div>
+        </div>
+      )}
+
+      {infoNotice && (
+        <div className="flex items-start gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-900 dark:border-blue-900/50 dark:bg-blue-950/30 dark:text-blue-200">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div className="min-w-0 flex-1 break-words">{infoNotice}</div>
         </div>
       )}
 
       {/* Two-Zone Pedagogical Studio */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left Zone: Live Voice Console & Transcript */}
-        <section className="flex flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#131924] lg:col-span-7">
+        <section className="flex min-w-0 flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#131924] lg:col-span-7">
           {/* Voice Control Header */}
-          <div className="border-b border-slate-100 p-6 dark:border-slate-800">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div>
-                <div className={`flex items-center gap-2 text-sm font-semibold ${statusInfo.tone}`}>
+          <div className="border-b border-slate-100 p-4 sm:p-6 dark:border-slate-800">
+            <div className="flex flex-col gap-4 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+              <div className="min-w-0">
+                <div className={`flex flex-wrap items-center gap-2 text-sm font-semibold ${statusInfo.tone}`}>
                   {statusInfo.icon}
                   <span>{statusInfo.label}</span>
                   {isAnalyzing && (
@@ -1072,32 +942,44 @@ export function LiveSessionStudio({
                     </>
                   )}
                 </div>
-                <div className="mt-1 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                   <span>{activeLangMeta.shortLabel}</span>
                   <span aria-hidden="true">·</span>
                   <span>Voz {config.voiceName}</span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums">{formatDuration(elapsedSeconds)}</span>
+                  {config.targetLanguage === 'auto' && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        onClick={toggleAutoMicLanguage}
+                        className="font-medium text-blue-700 underline-offset-2 hover:underline dark:text-blue-400"
+                      >
+                        Mic: {autoMicLang === 'en-US' ? 'Inglês' : 'Português'}
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
 
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
                 {!isActiveLive ? (
                   <button
                     type="button"
-                    onClick={startLiveSession}
-                    className="inline-flex items-center gap-2.5 rounded-xl bg-blue-600 px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
+                    onClick={() => void startLiveSession()}
+                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-2.5 rounded-xl bg-blue-600 px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 sm:w-auto whitespace-nowrap shrink-0"
                   >
                     <Mic className="h-4 w-4" />
                     <span>Iniciar Conversa por Voz</span>
                   </button>
                 ) : (
                   <>
-                    {transportMode === 'http-turns' && connState === 'listening' && (
+                    {connState === 'listening' && liveUserDraft.trim() && (
                       <button
                         type="button"
-                        onClick={() => void submitHttpVoiceTurn()}
-                        className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0"
+                        onClick={() => flushSpeechDraft(true)}
+                        className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white transition-colors hover:bg-blue-700 sm:w-auto whitespace-nowrap shrink-0"
                       >
                         <Send className="h-4 w-4" />
                         <span>Enviar Fala</span>
@@ -1106,7 +988,7 @@ export function LiveSessionStudio({
                     <button
                       type="button"
                       onClick={pauseLiveSession}
-                      className="inline-flex items-center gap-2 rounded-xl bg-rose-600 px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-rose-700 whitespace-nowrap shrink-0"
+                      className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-rose-600 px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-rose-700 sm:w-auto whitespace-nowrap shrink-0"
                     >
                       <Square className="h-4 w-4 fill-current" />
                       <span>Parar Microfone</span>
@@ -1116,9 +998,9 @@ export function LiveSessionStudio({
 
                 <button
                   type="button"
-                  onClick={handleFinishSession}
+                  onClick={() => void handleFinishSession()}
                   disabled={isGeneratingReport || transcript.length === 0}
-                  className="inline-flex items-center gap-2 rounded-xl border border-slate-200 px-4 py-3 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-45 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-slate-200 px-4 py-3 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-45 sm:w-auto dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
                 >
                   {isGeneratingReport ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
@@ -1130,35 +1012,63 @@ export function LiveSessionStudio({
               </div>
             </div>
 
-            <div className="mt-5 rounded-lg bg-slate-50 px-4 py-2 dark:bg-slate-900/70">
+            <div className="mt-4 rounded-lg bg-slate-50 px-3 py-2 sm:mt-5 sm:px-4 dark:bg-slate-900/70">
               <AudioWaveform
                 analyser={analyserNode}
                 isListening={connState === 'listening'}
                 isCoachSpeaking={connState === 'speaking'}
               />
             </div>
+
+            {corrections.length > 0 && (
+              <div className="mt-3 flex justify-end lg:hidden">
+                <button
+                  type="button"
+                  onClick={() =>
+                    correctionsPanelRef.current?.scrollIntoView({ behavior: 'smooth' })
+                  }
+                  className="text-xs font-semibold text-blue-700 hover:underline dark:text-blue-400"
+                >
+                  Ver {corrections.length} {corrections.length === 1 ? 'correção' : 'correções'} abaixo ↓
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Live Transcript Stream */}
-          <div className="flex-1 overflow-y-auto px-6 py-5" style={{ minHeight: '340px', maxHeight: '480px' }}>
-            {transcript.length === 0 && !liveUserDraft && !liveCoachDraft ? (
-              <div className="flex h-full min-h-[260px] flex-col items-center justify-center text-center">
+          <div className="min-h-[260px] max-h-[52vh] flex-1 overflow-y-auto px-4 py-4 sm:px-6 sm:py-5 lg:min-h-[340px] lg:max-h-[480px]">
+            {transcript.length === 0 && !liveUserDraft ? (
+              <div className="flex h-full min-h-[220px] flex-col items-center justify-center text-center">
                 <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-blue-50 text-blue-600 dark:bg-blue-950/50 dark:text-blue-400">
                   <MicOff className="h-5 w-5" />
                 </div>
-                <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
+                <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100 text-balance">
                   Comece a falar em Português ou Inglês
                 </h2>
                 <p className="mt-1.5 max-w-md text-sm text-slate-500 dark:text-slate-400">
-                  Prima <span className="font-medium text-slate-700 dark:text-slate-300">Iniciar Conversa por Voz</span> para dialogar em tempo real com o professor ou escreva uma frase abaixo para testar a análise imediata.
+                  Prima <span className="font-medium text-slate-700 dark:text-slate-300">Iniciar Conversa por Voz</span> ou escreva uma frase abaixo. Experimente um exemplo rápido:
                 </p>
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  {QUICK_TEST_PHRASES.map((phrase) => (
+                    <button
+                      key={phrase}
+                      type="button"
+                      onClick={() =>
+                        void processUserUtterance(phrase, { speakReply: false })
+                      }
+                      className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:border-blue-300 hover:bg-blue-50/60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-blue-700"
+                    >
+                      “{phrase}”
+                    </button>
+                  ))}
+                </div>
               </div>
             ) : (
               <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {transcript.map((msg) => (
                   <div key={msg.id} className="py-4 first:pt-0 last:pb-0">
-                    <div className="mb-1.5 flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-2 text-xs">
+                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span
                           className={`font-semibold ${
                             msg.speaker === 'user'
@@ -1204,9 +1114,9 @@ export function LiveSessionStudio({
                       {msg.speaker === 'coach' && (
                         <button
                           type="button"
-                          onClick={() => handlePlayCoachMessage(msg)}
+                          onClick={() => void handlePlayCoachMessage(msg)}
                           disabled={playingCoachMsgId !== null}
-                          className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 transition-colors hover:text-blue-600 disabled:opacity-40 dark:text-slate-400 dark:hover:text-blue-400"
+                          className="inline-flex min-h-[34px] items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-500 transition-colors hover:text-blue-600 disabled:opacity-40 dark:text-slate-400 dark:hover:text-blue-400"
                         >
                           {playingCoachMsgId === msg.id ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1218,7 +1128,7 @@ export function LiveSessionStudio({
                       )}
                     </div>
 
-                    <p className="text-sm leading-relaxed text-slate-800 dark:text-slate-200">
+                    <p className="break-words text-sm leading-relaxed text-slate-800 dark:text-slate-200">
                       {msg.text}
                     </p>
                   </div>
@@ -1229,19 +1139,8 @@ export function LiveSessionStudio({
                     <div className="mb-1 text-xs font-semibold text-slate-900 dark:text-slate-100">
                       Você · <span className="font-normal text-blue-600 dark:text-blue-400">a transcrever...</span>
                     </div>
-                    <p className="text-sm italic text-slate-600 dark:text-slate-300">
+                    <p className="break-words text-sm italic text-slate-600 dark:text-slate-300">
                       {liveUserDraft}
-                    </p>
-                  </div>
-                )}
-
-                {liveCoachDraft && (
-                  <div className="py-4">
-                    <div className="mb-1 text-xs font-semibold text-blue-700 dark:text-blue-400">
-                      Lingua Coach · <span className="font-normal">a responder...</span>
-                    </div>
-                    <p className="text-sm text-slate-700 dark:text-slate-200">
-                      {liveCoachDraft}
                     </p>
                   </div>
                 )}
@@ -1254,34 +1153,37 @@ export function LiveSessionStudio({
           {/* Text / Practice Fallback Input */}
           <form
             onSubmit={handleSendTextMessage}
-            className="flex items-center gap-2 border-t border-slate-100 p-4 dark:border-slate-800"
+            className="flex items-center gap-2 border-t border-slate-100 p-3 sm:p-4 dark:border-slate-800"
           >
             <input
               type="text"
               value={textInput}
               onChange={(e) => setTextInput(e.target.value)}
-              placeholder='Escreva ou teste uma frase (ex.: "I have 20 years and I live in Angola.")'
-              className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              placeholder='Escreva uma frase em PT ou EN (ex.: "I have 20 years...")'
+              className="min-h-[44px] min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             />
             <button
               type="submit"
               disabled={!textInput.trim() || connState === 'processing'}
-              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-40 dark:bg-blue-600 dark:hover:bg-blue-700 whitespace-nowrap shrink-0"
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-slate-900 px-3.5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-40 sm:px-4 dark:bg-blue-600 dark:hover:bg-blue-700 whitespace-nowrap shrink-0"
             >
               <Send className="h-4 w-4" />
-              <span>Enviar</span>
+              <span className="hidden sm:inline">Enviar</span>
             </button>
           </form>
         </section>
 
         {/* Right Zone: Pedagogical Corrections & Vocabulary Panel */}
-        <aside className="flex flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#131924] lg:col-span-5">
-          <div className="flex items-center justify-between gap-3 border-b border-slate-100 px-5 py-4 dark:border-slate-800">
+        <aside
+          ref={correctionsPanelRef}
+          className="flex min-w-0 flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#131924] lg:col-span-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3.5 sm:px-5 sm:py-4 dark:border-slate-800">
             <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-900">
               <button
                 type="button"
                 onClick={() => setActiveRightTab('corrections')}
-                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                className={`min-h-[36px] rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                   activeRightTab === 'corrections'
                     ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-slate-100'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
@@ -1292,7 +1194,7 @@ export function LiveSessionStudio({
               <button
                 type="button"
                 onClick={() => setActiveRightTab('vocabulary')}
-                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                className={`min-h-[36px] rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                   activeRightTab === 'vocabulary'
                     ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-slate-100'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
@@ -1309,7 +1211,7 @@ export function LiveSessionStudio({
                 onChange={(e) =>
                   setCategoryFilter(e.target.value as CorrectionCategory | 'all')
                 }
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                className="min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-blue-600 focus:outline-none sm:w-auto dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
               >
                 <option value="all">Todas as categorias</option>
                 {Object.entries(CATEGORY_META).map(([key, meta]) => (
@@ -1321,10 +1223,10 @@ export function LiveSessionStudio({
             )}
           </div>
 
-          <div className="flex-1 overflow-y-auto px-5 py-4" style={{ minHeight: '420px', maxHeight: '610px' }}>
+          <div className="min-h-[280px] max-h-[55vh] flex-1 overflow-y-auto px-4 py-4 sm:px-5 lg:min-h-[420px] lg:max-h-[600px]">
             {activeRightTab === 'corrections' ? (
               hideCorrectionsUntilEnd ? (
-                <div className="flex h-full min-h-[280px] flex-col items-center justify-center text-center">
+                <div className="flex h-full min-h-[240px] flex-col items-center justify-center text-center">
                   <Check className="mb-3 h-8 w-8 text-blue-600 dark:text-blue-400" />
                   <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
                     Modo “Correção no final” ativo
@@ -1338,7 +1240,7 @@ export function LiveSessionStudio({
                   </p>
                 </div>
               ) : filteredCorrections.length === 0 ? (
-                <div className="flex h-full min-h-[280px] flex-col items-center justify-center text-center">
+                <div className="flex h-full min-h-[240px] flex-col items-center justify-center text-center">
                   <CheckCircle2 className="mb-3 h-8 w-8 text-slate-300 dark:text-slate-600" />
                   <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
                     Nenhuma correção registada ainda
@@ -1360,7 +1262,7 @@ export function LiveSessionStudio({
                 </div>
               )
             ) : sessionVocab.length === 0 ? (
-              <div className="flex h-full min-h-[280px] flex-col items-center justify-center text-center">
+              <div className="flex h-full min-h-[240px] flex-col items-center justify-center text-center">
                 <BookMarked className="mb-3 h-8 w-8 text-slate-300 dark:text-slate-600" />
                 <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
                   Expressões e vocabulário útil
@@ -1374,11 +1276,11 @@ export function LiveSessionStudio({
                 {sessionVocab.map((item) => (
                   <div key={item.id} className="py-4 first:pt-1 last:pb-1">
                     <div className="flex items-start justify-between gap-3">
-                      <div>
-                        <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      <div className="min-w-0">
+                        <p className="break-words text-sm font-semibold text-slate-900 dark:text-slate-100">
                           {item.term}
                         </p>
-                        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                        <p className="mt-0.5 break-words text-xs text-slate-500 dark:text-slate-400">
                           {item.language === 'pt' ? 'Português' : 'English'} · {item.meaning}
                         </p>
                       </div>
@@ -1392,13 +1294,13 @@ export function LiveSessionStudio({
                             variant: config.targetLanguage,
                           })
                         }
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                        className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
                       >
                         <Volume2 className="h-3.5 w-3.5" />
                         <span>Ouvir</span>
                       </button>
                     </div>
-                    <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
+                    <p className="mt-2 break-words text-xs text-slate-600 dark:text-slate-300">
                       “{item.naturalUsage}”
                     </p>
                   </div>

@@ -124,120 +124,111 @@ export default function App() {
     });
   }, []);
 
-  const handleSaveVocabulary = useCallback(
-    (items: VocabularyItem[]) => {
-      if (items.length === 0) return;
-      setProfile((prev) => {
-        const existingTerms = new Set(
-          prev.learnedVocabulary.map((v) => v.term.toLowerCase())
-        );
-        const fresh = items.filter(
-          (i) => !existingTerms.has(i.term.toLowerCase())
-        );
-        if (fresh.length === 0) return prev;
-        const next: LearnerProfileState = {
-          ...prev,
-          learnedVocabulary: [...fresh, ...prev.learnedVocabulary].slice(0, 200),
-        };
-        try {
-          localStorage.setItem(STORAGE_PROFILE_KEY, JSON.stringify(next));
-        } catch {
-          // ignore
-        }
-        void fetch('/api/history/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(next),
-        }).catch(() => {
-          // ignore
-        });
-        return next;
+  const handleSaveVocabulary = useCallback((items: VocabularyItem[]) => {
+    if (items.length === 0) return;
+    setProfile((prev) => {
+      const existingTerms = new Set(
+        prev.learnedVocabulary.map((v) => v.term.toLowerCase())
+      );
+      const fresh = items.filter(
+        (i) => !existingTerms.has(i.term.toLowerCase())
+      );
+      if (fresh.length === 0) return prev;
+      const next: LearnerProfileState = {
+        ...prev,
+        learnedVocabulary: [...fresh, ...prev.learnedVocabulary].slice(0, 200),
+      };
+      try {
+        localStorage.setItem(STORAGE_PROFILE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      void fetch('/api/history/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      }).catch(() => {
+        // ignore
       });
-    },
-    []
-  );
+      return next;
+    });
+  }, []);
 
-  const handleSessionCompleted = useCallback(
-    (report: SessionReport) => {
-      setProfile((prev) => {
-        const diffMap = new Map(
-          prev.recurringDifficulties.map((d) => [
-            `${d.category}:${d.pattern.toLowerCase()}`,
-            { ...d },
-          ])
-        );
+  const handleSessionCompleted = useCallback((report: SessionReport) => {
+    setProfile((prev) => {
+      const diffMap = new Map(
+        prev.recurringDifficulties.map((d) => [
+          `${d.category}:${d.pattern.toLowerCase()}`,
+          { ...d },
+        ])
+      );
 
-        for (const freq of report.frequentErrors) {
-          const key = `${freq.category}:${freq.pattern.toLowerCase()}`;
-          const existing = diffMap.get(key);
-          if (existing) {
-            existing.occurrences += Math.max(1, freq.count);
-            existing.lastSeen = report.createdAt;
-          } else {
-            diffMap.set(key, {
-              pattern: freq.pattern,
-              category: freq.category,
-              occurrences: Math.max(1, freq.count),
-              lastSeen: report.createdAt,
-            });
-          }
+      for (const freq of report.frequentErrors) {
+        const key = `${freq.category}:${freq.pattern.toLowerCase()}`;
+        const existing = diffMap.get(key);
+        if (existing) {
+          existing.occurrences += Math.max(1, freq.count);
+          existing.lastSeen = report.createdAt;
+        } else {
+          diffMap.set(key, {
+            pattern: freq.pattern,
+            category: freq.category,
+            occurrences: Math.max(1, freq.count),
+            lastSeen: report.createdAt,
+          });
         }
+      }
 
-        const nextDiffs = Array.from(diffMap.values())
-          .sort((a, b) => b.occurrences - a.occurrences)
-          .slice(0, 40);
+      const nextDiffs = Array.from(diffMap.values())
+        .sort((a, b) => b.occurrences - a.occurrences)
+        .slice(0, 40);
 
-        const next: LearnerProfileState = {
-          ...prev,
-          sessions: [report, ...prev.sessions].slice(0, 50),
-          recurringDifficulties: nextDiffs,
-        };
+      const next: LearnerProfileState = {
+        ...prev,
+        sessions: [report, ...prev.sessions].slice(0, 50),
+        recurringDifficulties: nextDiffs,
+      };
 
-        try {
-          localStorage.setItem(STORAGE_PROFILE_KEY, JSON.stringify(next));
-        } catch {
-          // ignore
-        }
-        void fetch('/api/history/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(next),
-        }).catch(() => {
-          // ignore
-        });
-        return next;
+      try {
+        localStorage.setItem(STORAGE_PROFILE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      void fetch('/api/history/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      }).catch(() => {
+        // ignore
       });
+      return next;
+    });
 
-      setSelectedReportId(report.id);
-      setActiveView('reports');
-    },
-    []
-  );
+    setSelectedReportId(report.id);
+    setActiveView('reports');
+  }, []);
 
-  const handleDrillCompleted = useCallback(
-    (drill: CompletedDrill) => {
-      setProfile((prev) => {
-        const next: LearnerProfileState = {
-          ...prev,
-          completedDrills: [drill, ...prev.completedDrills].slice(0, 150),
-        };
-        try {
-          localStorage.setItem(STORAGE_PROFILE_KEY, JSON.stringify(next));
-        } catch {
-          // ignore
-        }
-        void fetch('/api/history/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(next),
-        }).catch(() => {
-          // ignore
-        });
-        return next;
+  const handleDrillCompleted = useCallback((drill: CompletedDrill) => {
+    setProfile((prev) => {
+      const next: LearnerProfileState = {
+        ...prev,
+        completedDrills: [drill, ...prev.completedDrills].slice(0, 150),
+      };
+      try {
+        localStorage.setItem(STORAGE_PROFILE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      void fetch('/api/history/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      }).catch(() => {
+        // ignore
       });
-    },
-    []
-  );
+      return next;
+    });
+  }, []);
 
   const handleClearHistory = useCallback(() => {
     persistProfile(EMPTY_PROFILE);
@@ -255,10 +246,10 @@ export default function App() {
   ];
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#F7F8FA] text-[#111827] dark:bg-[#0B0F17] dark:text-[#F3F4F6]">
+    <div className="flex min-h-screen flex-col overflow-x-hidden bg-[#F7F8FA] text-[#111827] dark:bg-[#0B0F17] dark:text-[#F3F4F6]">
       {/* Strict 3-Zone Top Navigation Bar */}
       <header className="border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-[#131924]">
-        <div className="mx-auto flex max-w-[1320px] items-center justify-between gap-8 px-6 py-4">
+        <div className="mx-auto flex max-w-[1320px] items-center justify-between gap-4 px-4 py-3.5 sm:gap-8 sm:px-6 sm:py-4">
           {/* Zone 1: Single-line brand wordmark */}
           <button
             type="button"
@@ -301,7 +292,7 @@ export default function App() {
                   activeView === 'live' ? 'pronunciation' : 'live'
                 )
               }
-              className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0"
+              className="min-h-[38px] rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 sm:px-4 whitespace-nowrap shrink-0"
             >
               {activeView === 'live' ? 'Treinar Pronúncia' : 'Praticar Agora'}
             </button>
@@ -311,17 +302,17 @@ export default function App() {
         {/* Mobile navigation row */}
         <nav
           aria-label="Navegação móvel"
-          className="flex items-center gap-4 overflow-x-auto border-t border-slate-100 px-6 py-2.5 md:hidden dark:border-slate-800"
+          className="flex items-center justify-between gap-2 overflow-x-auto border-t border-slate-100 px-4 py-1 md:hidden dark:border-slate-800"
         >
           {navItems.map((item) => (
             <button
               key={item.id}
               type="button"
               onClick={() => setActiveView(item.id)}
-              className={`text-xs font-medium whitespace-nowrap shrink-0 ${
+              className={`min-h-[40px] border-b-2 px-2 py-2 text-xs font-medium whitespace-nowrap shrink-0 ${
                 activeView === item.id
-                  ? 'text-blue-700 dark:text-blue-400'
-                  : 'text-slate-600 dark:text-slate-400'
+                  ? 'border-blue-600 text-blue-700 dark:border-blue-400 dark:text-blue-400'
+                  : 'border-transparent text-slate-600 dark:text-slate-400'
               }`}
             >
               {item.label}
@@ -331,7 +322,7 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto w-full max-w-[1320px] flex-1 px-6 py-6">
+      <main className="mx-auto w-full max-w-[1320px] flex-1 px-4 py-4 sm:px-6 sm:py-6">
         {activeView === 'live' && (
           <LiveSessionStudio
             config={config}
@@ -376,14 +367,14 @@ export default function App() {
 
       {/* Quiet Footer with Theme Switch */}
       <footer className="border-t border-slate-200 bg-white dark:border-slate-800 dark:bg-[#131924]">
-        <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-4 px-6 py-4 text-xs text-slate-500 dark:text-slate-400">
+        <div className="mx-auto flex max-w-[1320px] flex-col items-start justify-between gap-3 px-4 py-4 text-xs text-slate-500 sm:flex-row sm:items-center sm:gap-4 sm:px-6 dark:text-slate-400">
           <p>
             Lingua Coach AI · Português e Inglês com variantes regionais · Pontuações educativas
           </p>
           <button
             type="button"
             onClick={() => setDarkMode((d) => !d)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
           >
             {darkMode ? (
               <>
